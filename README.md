@@ -2,30 +2,15 @@
 
 <!-- mcp-name: io.github.jorgen-k/reddit-mcp -->
 
-> **Not working right now.** Reddit [ended support for RSS feeds on 13 November 2026](https://techcrunch.com/2026/09/30/reddit-is-killing-rss-feeds-ending-public-api-access-because-of-ai-bots/),
-> and this server is built entirely on them, so every tool currently fails. I am
-> looking for other ways to solve this. Progress is tracked in the issue tracker.
-> The description below is how the server worked before the shutdown.
-
 **Read Reddit from local MCP-compatible clients, including Claude Code, Codex, and ChatGPT Desktop, without an API key.** No app registration, no account.
 
-Reddit's data API is effectively closed. New apps need a stated moderation use
-case and manual approval, anonymous `.json` access is blocked, and the free tier
-that third-party tools were built on is gone. Most "Reddit for LLMs" integrations
-now start with a credentials dance you can't complete.
+Reddit ended its public RSS feeds on 13 November 2026 and is closing public access to its Data API. This server now reads Reddit from [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift), a public archive of Reddit posts and comments that runs minutes behind the site.
 
-Reddit still publishes public Atom/RSS feeds for every subreddit, thread, user and
-search. This small local MCP server makes those feeds available as tools to
-compatible clients: browse a subreddit, read a thread and its comments, search
-across the site.
+It does not search all of Reddit; the archive cannot. Your AI client finds threads and communities with its own web search (`site:reddit.com <topic>`), and this server reads them: a thread with its full comment tree, a subreddit's newest posts, keyword search inside a subreddit, and a subreddit's rules.
 
-Those feeds are published to be fetched, which is why this keeps working. It reads a
-supported path in a format frozen since 2005, so there is no markup to break when
-Reddit ships its next redesign.
+**What you don't get:** scores, upvote ratios, comment counts, and search across all of Reddit. The archive's scores are snapshots from when it stored a post, so they are left out rather than shown wrong.
 
-**What you don't get:** scores, upvote ratios, comment counts. Those exist only in
-the gated API, and nothing here fakes them. Titles, authors, timestamps, and the
-full text of posts and comments all come through.
+**Already installed?** `uvx` keeps running the version it has cached, so restarting is not enough. Run `uv cache clean reddit-rss-mcp` once, or change `reddit-rss-mcp` to `reddit-rss-mcp@latest` in your configuration so every start picks up the newest release. Tool names are unchanged; only `fetch_json` is gone.
 
 ## Install
 
@@ -36,7 +21,7 @@ Python and dependencies itself, and there is nothing else to set up.
 **Claude Code:**
 
 ```sh
-claude mcp add reddit --scope user -- uvx reddit-rss-mcp
+claude mcp add reddit --scope user -- uvx reddit-rss-mcp@latest
 ```
 
 Verify with `claude mcp get reddit` or `claude mcp list`. If Claude Code cannot
@@ -45,7 +30,7 @@ find `uvx`, use its absolute path (`which uvx`) instead of the bare command.
 **Codex CLI:**
 
 ```sh
-codex mcp add reddit -- uvx reddit-rss-mcp
+codex mcp add reddit -- uvx reddit-rss-mcp@latest
 ```
 
 Verify with `codex mcp list`. To use a local checkout instead, run:
@@ -61,7 +46,7 @@ automatically for every trusted checkout.
 **ChatGPT Desktop:** it shares MCP configuration with Codex, so the Codex command
 above also installs Reddit for ChatGPT Desktop. Restart the ChatGPT app, then use
 `/mcp` to see the connected server. You can also add it in **Settings → MCP
-servers → Add server**, choose **STDIO**, and enter `uvx reddit-rss-mcp`.
+servers → Add server**, choose **STDIO**, and enter `uvx reddit-rss-mcp@latest`.
 
 **ChatGPT Work on the web:** it does not read your local MCP configuration. It
 uses plugins and their remote MCP tools instead.
@@ -70,7 +55,7 @@ uses plugins and their remote MCP tools instead.
 [latest release](https://github.com/jorgen-k/reddit-mcp/releases/latest), then
 double-click it, drag it into Claude Desktop, or choose **Settings → Extensions →
 Advanced settings → Install Extension**. No JSON editing or absolute paths. (It
-runs `uvx reddit-rss-mcp`, so `uv` still needs to be on your PATH.)
+runs `uvx reddit-rss-mcp@latest`, so `uv` still needs to be on your PATH.)
 
 **Claude Desktop, manual local-server configuration:** add this to
 `~/Library/Application Support/Claude/claude_desktop_config.json`, using the
@@ -81,7 +66,7 @@ absolute path from `which uvx` (the app doesn't inherit your shell `PATH`):
   "mcpServers": {
     "reddit": {
       "command": "/absolute/path/to/uvx",
-      "args": ["reddit-rss-mcp"]
+      "args": ["reddit-rss-mcp@latest"]
     }
   }
 }
@@ -103,15 +88,12 @@ bundle rather than the manual configuration.
 
 | Tool | What it does |
 |------|--------------|
-| `search_reddit(query, subreddit=None, sort="relevance", time_filter="all", limit=25)` | Search Reddit discussions for real user opinions and experiences on a topic. |
-| `browse_subreddit(subreddit, sort="hot", time_filter="day", limit=25)` | What a community is posting right now (`hot`/`new`/`top`/`rising`/`controversial`). |
-| `get_post(url, comment_limit=50)` | One thread in full: the post plus its comments (a flat list; the reply tree isn't in the feed). |
-| `fetch_json(url)` | The remaining Reddit feed shapes: `/user/<name>`, multireddits, `/domain/<site>`. |
+| `get_post(url, comment_limit=50)` | One thread in full: the post and its comment tree, replies nested under the comment they answer. Says whether the thread is locked. |
+| `browse_subreddit(subreddit, sort="hot", time_filter="day", limit=25)` | A subreddit's newest posts. `sort` and `time_filter` are kept for compatibility; the archive has no hot/top ranking. |
+| `search_reddit(query, subreddit, sort="relevance", time_filter="all", limit=25)` | Threads on a keyword inside one subreddit, newest first. A subreddit is required now. |
+| `find_subreddits(prefix, limit=10)` | Subreddits whose names start with `prefix`, with size, description and posting rules. |
 
-`fetch_json` is deliberately not a general web fetcher. URLs on other hosts are
-refused unless you start the server with `REDDIT_MCP_ALLOW_ANY_URL=1`, so an
-unrelated fetch tool doesn't sit in the client's tool list waiting to be picked at the
-wrong moment.
+The plugin in `plugin/` also carries a `reddit-research` skill that walks the client through the search-then-read workflow, and through checking a subreddit's rules before suggesting a post.
 
 ## Other ways to install
 
@@ -178,30 +160,15 @@ it's restarted.
 
 ## Limits worth knowing
 
-Read-only, public content only. Be considerate with request volume; these are
-public feeds.
+Read-only, public content only. Be considerate with request volume; Arctic Shift is a free service run by one person.
 
-**No scores, vote counts, or comment counts.** RSS doesn't carry them. For those
-you need Reddit's Data API, which now requires a moderation use case and approval.
+**The archive can be slow or down.** It has no uptime guarantee. When it is overloaded, the server retries a few times with backoff and then says the archive is unavailable. That is not the same as no results.
 
-**Rate limiting.** Reddit throttles unauthenticated RSS aggressively. On an HTTP
-429 the server retries with backoff, honoring the `Retry-After` header when present
-and otherwise sleeping roughly 2, 4, 8, 16, 32, 64, 128 seconds (plus jitter) across
-up to 7 retries. It also keeps a minimum gap between outbound requests to avoid
-tripping the limit in the first place. All tools share this.
+**It depends on Reddit's API.** Arctic Shift collects through Reddit's Data API, whose public access Reddit closes in March 2027. What happens to the archive after that is not known.
 
-**Search is only as good as Reddit's search.** `search_reddit` uses Reddit's own
-search engine; RSS is just the output format, so results match the website, not a
-separate weaker index. That engine has real limits:
+**Keyword search needs a subreddit,** and can time out on the largest ones. `browse_subreddit` and web search still work there.
 
-- **It doesn't search comment text**, only post titles and bodies (and community
-  names). A term that appears only in a comment won't be found.
-- **Very new posts lag**, because indexing isn't instant. To catch brand-new posts
-  reliably, use `browse_subreddit(sort="new")`.
-- **It isn't exhaustive.** Low-relevance results get dropped or buried.
-
-So "no results" means Reddit's search didn't surface it, not that it was never
-posted.
+**No scores, vote counts, or comment counts.** See above.
 
 ## License
 

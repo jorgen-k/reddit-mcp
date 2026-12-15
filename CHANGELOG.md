@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The server reads Reddit from the Arctic Shift archive instead of Reddit's RSS feeds, which Reddit ended on 13 November 2026. Every tool works again.
+- `get_post` returns the full comment tree, replies nested, and says whether a thread is locked.
+- `browse_subreddit` always lists the newest posts; `sort` and `time_filter` are accepted and have no effect.
+- `search_reddit` searches inside one subreddit and requires one. To search all of Reddit, the client uses its own web search with `site:reddit.com`.
+- The `.mcpb` runs `uvx reddit-rss-mcp@latest`.
+
+### Added
+
+- `find_subreddits`: subreddits by name with size, description and posting rules.
+- The server tells clients how to use it (search with your own web search, then read here), and the plugin carries a `reddit-research` skill with the same workflow.
+
+### Removed
+
+- `fetch_json`. The archive has no counterpart for user pages, multireddits or `/domain/` feeds.
+
+### Upgrading
+
+`uvx` keeps the cached version. Run `uv cache clean reddit-rss-mcp` once, or use `reddit-rss-mcp@latest` in your configuration.
+
 ## [1.2.2] - 2026-11-21
 
 ### Changed

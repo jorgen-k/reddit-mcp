@@ -30,6 +30,6 @@ jobs:
           uv run --python ${{ matrix.python-version }} python -c "
           import asyncio, server
           names = sorted(t.name for t in asyncio.run(server.mcp.list_tools()))
-          assert names == ['browse_subreddit', 'fetch_json', 'get_post', 'search_reddit'], names
+          assert names == ['browse_subreddit', 'find_subreddits', 'get_post', 'search_reddit'], names
           print('tools ok:', names)
           "

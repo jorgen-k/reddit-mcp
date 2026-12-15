@@ -1,47 +1,107 @@
 #!/usr/bin/env python3
-"""Local MCP server that reads Reddit through its public RSS feeds.
+"""Local MCP server that reads Reddit through the Arctic Shift archive.
 
-Reddit gates its Data API (new apps require a moderation use case + approval)
-and blocks anonymous ``.json`` access, but it still publishes public **Atom/RSS
-feeds** for reading content. These tools fetch those feeds and trim them to the
-useful fields. No authentication, account, or app registration required.
+Reddit ended its public RSS feeds on 2026-11-13 and is closing public Data API
+access, so this server reads the public Arctic Shift archive
+(https://arctic-shift.photon-reddit.com) instead. No account, key or OAuth.
 
-Feeds carry title, author, link, timestamp, and full post/comment text — but
-NOT scores, upvote ratios, or comment counts (those only exist in the gated API).
-
-``fetch_json`` covers the remaining Reddit feed shapes (user, multireddit,
-domain). It refuses other hosts unless REDDIT_MCP_ALLOW_ANY_URL=1 is set.
+It does not search all of Reddit: the archive cannot, and searching the web from
+here is not workable. The model finds threads and communities with its own web
+search and reads them here. There are no scores or comment counts: the archive
+only has snapshots from when it stored an item.
 """
 
 from __future__ import annotations
 
 import asyncio
-import html
 import os
 import random
 import re
 import time
-import xml.etree.ElementTree as ET
-from urllib.parse import urlsplit, urlunsplit
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 
-# Feed readers send their own User-Agent; Reddit serves RSS to them normally.
-USER_AGENT = os.environ.get("REDDIT_USER_AGENT", "reddit-mcp/1.0 (personal RSS reader)")
-REDDIT_BASE = "https://www.reddit.com"
-ATOM = {"a": "http://www.w3.org/2005/Atom"}
+USER_AGENT = os.environ.get(
+    "REDDIT_USER_AGENT", "reddit-rss-mcp (+https://github.com/jorgen-k/reddit-mcp)"
+)
 TIMEOUT = 30.0
 TEXT_MAX = 2000
 
-# Reddit throttles its unauthenticated RSS feeds aggressively. Retry 429s with
-# backoff (honoring Retry-After) and keep a global minimum gap between requests
-# rather than failing fast.
+# Retry rate limits (429) and archive overload with backoff (honoring
+# Retry-After) and keep a global minimum gap between requests rather than
+# failing fast.
 MAX_RETRIES = 7  # retries after the first attempt: ~2,4,8,16,32,64,128s backoff
+MAX_TOTAL_WAIT = 60.0  # seconds; a tool call gives up rather than outlast the client
 BACKOFF_BASE = 2.0  # seconds; per-retry sleep is BACKOFF_BASE * 2**attempt + jitter
 MIN_INTERVAL = 1.0  # minimum seconds between outbound requests
 
-mcp = MCPServer("reddit")
+ARCHIVE_BASE = "https://arctic-shift.photon-reddit.com"
+OVERLOAD_RETRIES = 3
+
+INSTRUCTIONS = """\
+This server reads Reddit threads and subreddits from the Arctic Shift archive. \
+It cannot search all of Reddit. To find discussions or communities on a topic, \
+use your own web search with `site:reddit.com <topic>`, then read the threads it \
+finds with get_post, which returns the post and its comment tree. Use \
+browse_subreddit and search_reddit to look inside a community you already know. \
+Before suggesting where to post, look the subreddit up with find_subreddits and \
+read its rules, self-promotion rules especially. The archive can lag Reddit by \
+minutes and can be temporarily unavailable; unavailable is not the same as no results.
+"""
+
+mcp = MCPServer("reddit", instructions=INSTRUCTIONS)
+
+
+class ArchiveUnavailable(RuntimeError):
+    """The archive did not answer usefully (overloaded or down)."""
+
+
+def _iso(ts: float | None) -> str | None:
+    """A Unix timestamp as UTC ISO 8601, e.g. 2026-12-10T13:34:16Z."""
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _is_overload(resp) -> bool:
+    """Arctic Shift's "try again" answers: 422 "Timeout..." or "Query timed out"."""
+    if resp.status_code < 400 or resp.status_code >= 500:
+        return False
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    error = str(body.get("error") or "")
+    return error.startswith("Timeout") or "timed out" in error.lower()
+
+
+async def _archive_get(path: str, params: dict) -> list | dict:
+    """GET an Arctic Shift endpoint and return its `data` field."""
+    async with httpx.AsyncClient(
+        timeout=TIMEOUT, follow_redirects=True, headers={"User-Agent": USER_AGENT}
+    ) as client:
+        resp = await _get_with_retry(client, f"{ARCHIVE_BASE}{path}", params)
+    if resp.status_code >= 500:
+        raise ArchiveUnavailable(
+            f"The Arctic Shift archive is unavailable right now (HTTP {resp.status_code}). "
+            "Try again in a few minutes."
+        )
+    try:
+        body = resp.json()
+    except ValueError:
+        raise ArchiveUnavailable(
+            f"The Arctic Shift archive sent an unreadable answer (HTTP {resp.status_code})."
+        )
+    if not isinstance(body, dict):
+        raise ArchiveUnavailable("The Arctic Shift archive sent an unexpected answer.")
+    if body.get("error"):
+        raise ValueError(f"The Arctic Shift archive refused the request: {body['error']}")
+    return body.get("data")
 
 # Serialize the throttle so concurrent tool calls still respect MIN_INTERVAL.
 _throttle_lock = asyncio.Lock()
@@ -61,7 +121,7 @@ async def _throttle() -> None:
 
 
 def _parse_retry_after(value: str | None) -> float | None:
-    """Reddit sends Retry-After as integer seconds; ignore the HTTP-date form."""
+    """A wait header as seconds; the HTTP-date form is ignored."""
     if not value:
         return None
     try:
@@ -70,61 +130,53 @@ def _parse_retry_after(value: str | None) -> float | None:
         return None
 
 
+def _wait_hint(headers) -> float | None:
+    """Seconds the server asks us to wait: X-RateLimit-Reset, else Retry-After."""
+    return _parse_retry_after(headers.get("X-RateLimit-Reset")) or _parse_retry_after(
+        headers.get("Retry-After")
+    )
+
+
 async def _get_with_retry(
     client: httpx.AsyncClient, url: str, params: dict | None = None
 ) -> httpx.Response:
-    """GET with throttling and 429 retry/backoff.
+    """GET with throttling, retrying rate limits, overload and network errors.
 
-    On a 429 we wait for the Retry-After header (if present) or an exponential
-    backoff with jitter, retrying up to MAX_RETRIES times. Only after exhausting
-    retries do we raise the rate-limited error, noting attempts and the last
-    Retry-After seen.
+    A 429 waits for the server's hint (X-RateLimit-Reset or Retry-After) or an
+    exponential backoff with jitter. Overload answers and network errors get the
+    same backoff but only OVERLOAD_RETRIES times. All waiting together stays
+    under MAX_TOTAL_WAIT, so a struggling archive fails within a minute with
+    ArchiveUnavailable instead of outlasting the client's tool timeout.
     """
-    last_retry_after: float | None = None
+    waited = 0.0
+    trouble = 0  # overload answers and network errors so far
     for attempt in range(MAX_RETRIES + 1):
         await _throttle()
-        resp = await client.get(url, params=params)
-        if resp.status_code != 429:
-            return resp
-        last_retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-        if attempt == MAX_RETRIES:
-            break
-        if last_retry_after is not None:
-            delay = last_retry_after
+        hint = None
+        try:
+            resp = await client.get(url, params=params)
+        except httpx.TransportError:
+            resp = None
+            trouble += 1
         else:
-            delay = BACKOFF_BASE * (2**attempt) + random.random()
+            if resp.status_code == 429:
+                hint = _wait_hint(resp.headers)
+            elif _is_overload(resp):
+                trouble += 1
+            else:
+                return resp
+        if trouble > OVERLOAD_RETRIES or attempt == MAX_RETRIES:
+            break
+        delay = hint if hint is not None else BACKOFF_BASE * (2**attempt) + random.random()
+        if waited + delay > MAX_TOTAL_WAIT:
+            break
         await asyncio.sleep(delay)
+        waited += delay
 
-    attempts = MAX_RETRIES + 1
-    suffix = (
-        f"; last Retry-After was {last_retry_after:g}s"
-        if last_retry_after is not None
-        else ""
+    raise ArchiveUnavailable(
+        "The Arctic Shift archive is overloaded, rate-limiting or unreachable right "
+        "now. Try again in a few minutes; this is not the same as no results."
     )
-    raise RuntimeError(
-        f"Reddit rate-limited this request (HTTP 429) after {attempts} "
-        f"attempt(s){suffix}. Wait a bit and retry."
-    )
-
-
-# --------------------------------------------------------------------------- #
-# Fetch + parse
-# --------------------------------------------------------------------------- #
-async def _fetch_feed(url: str, params: dict | None = None) -> tuple[str | None, list[dict]]:
-    """GET an Atom feed and return (feed_title, [refined entries])."""
-    headers = {"User-Agent": USER_AGENT}
-    async with httpx.AsyncClient(
-        timeout=TIMEOUT, follow_redirects=True, headers=headers
-    ) as client:
-        resp = await _get_with_retry(client, url, params)
-    resp.raise_for_status()
-    try:
-        root = ET.fromstring(resp.content)
-    except ET.ParseError as e:
-        raise RuntimeError(f"Could not parse feed (not valid Atom XML): {e}")
-    feed_title = root.findtext("a:title", namespaces=ATOM)
-    entries = [_refine_entry(e) for e in root.findall("a:entry", ATOM)]
-    return feed_title, entries
 
 
 # --------------------------------------------------------------------------- #
@@ -138,56 +190,97 @@ def _truncate(text: str | None, limit: int = TEXT_MAX) -> str | None:
     return text[:limit] + f"… [truncated, {len(text)} chars total]"
 
 
-def _html_to_text(raw: str | None, limit: int = TEXT_MAX) -> str | None:
-    """Convert the HTML in a feed <content> to readable plain text."""
-    if not raw:
-        return raw
-    s = re.sub(r"(?is)<(script|style).*?</\1>", "", raw)
-    s = re.sub(r"(?i)<br\s*/?>", "\n", s)
-    s = re.sub(r"(?i)</p>", "\n\n", s)
-    s = re.sub(r"(?s)<[^>]+>", "", s)
-    s = html.unescape(s)
-    s = re.sub(r"\n{3,}", "\n\n", s).strip()
-    return _truncate(s, limit)
+_POST_ID = re.compile(r"[0-9a-z]+")
 
 
-def _refine_entry(entry: ET.Element) -> dict:
-    """Reduce an Atom entry (post or comment) to the useful fields."""
-    full_id = entry.findtext("a:id", default="", namespaces=ATOM)
-    kind, _, short_id = full_id.partition("_")  # e.g. "t3_abc123"
-    link_el = entry.find("a:link", ATOM)
-    category = entry.find("a:category", ATOM)
+def _post_id_from_url(url: str) -> str:
+    """The post id in a Reddit thread URL (.../comments/<id>/, /gallery/<id>, redd.it/<id>)."""
+    parts = urlsplit(url.strip())
+    host = parts.netloc.lower().split(":")[0]
+    segments = [s for s in parts.path.split("/") if s]
+    candidate = None
+    for marker in ("comments", "gallery"):
+        if marker in segments:
+            i = segments.index(marker)
+            if i + 1 < len(segments):
+                candidate = segments[i + 1]
+            break
+    if candidate is None and host in ("redd.it", "www.redd.it") and len(segments) == 1:
+        candidate = segments[0]
+    if candidate is not None:
+        match = _POST_ID.match(candidate.lower())
+        if match:
+            return match.group(0)
+    if len(segments) >= 3 and segments[-2] == "s":
+        raise ValueError(
+            f"{url!r} is a Reddit share link, which this server cannot resolve. "
+            "Open it to get the thread URL (with /comments/<id>/) and pass that."
+        )
+    raise ValueError(
+        f"{url!r} is not a Reddit thread URL. Expected "
+        "https://www.reddit.com/r/<subreddit>/comments/<id>/... or https://redd.it/<id>."
+    )
+
+
+def _refine_post(p: dict) -> dict:
+    """Reduce an archived post to the useful fields (no vote counts: they are stale)."""
+    permalink = p.get("permalink") or ""
+    text = p.get("selftext") if p.get("is_self", True) else p.get("url")
     return {
-        "id": short_id or full_id,
-        "type": {"t3": "post", "t1": "comment"}.get(kind, kind or None),
-        "title": entry.findtext("a:title", namespaces=ATOM),
-        "author": entry.findtext("a:author/a:name", namespaces=ATOM),
-        "subreddit": category.get("term") if category is not None else None,
-        "published": entry.findtext("a:published", namespaces=ATOM),
-        "updated": entry.findtext("a:updated", namespaces=ATOM),
-        "link": link_el.get("href") if link_el is not None else None,
-        "text": _html_to_text(entry.findtext("a:content", namespaces=ATOM)),
+        "id": p.get("id"),
+        "title": p.get("title"),
+        "author": p.get("author"),
+        "subreddit": p.get("subreddit"),
+        "created": _iso(p.get("created_utc")),
+        "link": f"https://www.reddit.com{permalink}" if permalink else p.get("url"),
+        "text": _truncate(text),
+        "locked": bool(p.get("locked")),
     }
 
 
-def _is_reddit_host(netloc: str) -> bool:
-    host = netloc.lower().split(":")[0]
-    return host == "reddit.com" or host.endswith(".reddit.com")
-
-
-def _allow_any_url() -> bool:
-    """Whether the operator has opted in to fetching non-Reddit hosts."""
-    return os.environ.get("REDDIT_MCP_ALLOW_ANY_URL", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+def _refine_tree(nodes: list) -> tuple[list[dict], int]:
+    """Comments as a nested tree, plus how many replies the archive left collapsed."""
+    comments: list[dict] = []
+    hidden = 0
+    for node in nodes or []:
+        data = node.get("data") or {}
+        if node.get("kind") == "more":
+            hidden += len(data.get("children") or [])
+            continue
+        replies = data.get("replies")
+        children = (
+            (replies.get("data") or {}).get("children") or [] if isinstance(replies, dict) else []
+        )
+        nested, nested_hidden = _refine_tree(children)
+        hidden += nested_hidden
+        comments.append(
+            {
+                "id": data.get("id"),
+                "author": data.get("author"),
+                "created": _iso(data.get("created_utc")),
+                "text": _truncate(data.get("body")),
+                "replies": nested,
+            }
+        )
+    return comments, hidden
 
 
 # --------------------------------------------------------------------------- #
 # Tools
 # --------------------------------------------------------------------------- #
+def _sub_name(subreddit: str) -> str:
+    """A subreddit name from "name", "r/name", "/r/name" or a subreddit URL."""
+    segments = [s for s in urlsplit(subreddit.strip()).path.split("/") if s]
+    for i, seg in enumerate(segments[:-1]):
+        if seg.lower() == "r":
+            return segments[i + 1]
+    return segments[-1] if segments else ""
+
+
+def _clamp(limit: int, high: int = 100) -> int:
+    return max(1, min(int(limit), high))
+
+
 @mcp.tool()
 async def browse_subreddit(
     subreddit: str,
@@ -195,71 +288,62 @@ async def browse_subreddit(
     time_filter: str = "day",
     limit: int = 25,
 ) -> dict:
-    """Read what a subreddit is posting right now, to see a community's live activity.
+    """See what a subreddit has posted lately, newest first.
 
-    Use this when the question is about what people in a specific community are
-    currently saying or doing, or when a post is too recent for Reddit's search
-    index to have caught it yet (search lags; "new" here does not).
+    Use this when the question is about what a specific community is talking
+    about right now, or to find fresh threads worth joining in a community you
+    already know. Follow up with get_post to read a thread and its comments.
 
-    Scores, upvote ratios, and comment counts are not available.
+    Posts always come newest first: the archive has no hot/top ranking, so
+    `sort` and `time_filter` are accepted but have no effect. No scores or
+    comment counts.
 
     Args:
         subreddit: Subreddit name, with or without the "r/" prefix.
-        sort: One of hot, new, top, rising, controversial.
-        time_filter: For top/controversial — hour, day, week, month, year, all.
+        sort: Accepted for compatibility; posts are always newest first.
+        time_filter: Accepted for compatibility; has no effect.
         limit: Number of posts (1-100).
     """
-    sub = subreddit.strip().removeprefix("r/").strip("/")
-    sort = sort.strip().lower()
-    limit = max(1, min(int(limit), 100))
-    params: dict[str, str | int] = {"limit": limit}
-    if sort in ("top", "controversial"):
-        params["t"] = time_filter
-    title, entries = await _fetch_feed(f"{REDDIT_BASE}/r/{sub}/{sort}/.rss", params)
-    return {
-        "subreddit": sub,
-        "sort": sort,
-        "feed_title": title,
-        "count": len(entries),
-        "posts": entries,
-    }
+    sub = _sub_name(subreddit)
+    posts = await _archive_get(
+        "/api/posts/search", {"subreddit": sub, "sort": "desc", "limit": _clamp(limit)}
+    )
+    refined = [_refine_post(p) for p in posts or []]
+    return {"subreddit": sub, "count": len(refined), "posts": refined}
 
 
 @mcp.tool()
 async def get_post(url: str, comment_limit: int = 50) -> dict:
-    """Read one Reddit thread in full: the original post plus its comments.
+    """Read one Reddit thread in full: the original post plus its comment tree.
 
-    Use this after a search or a browse turns up a promising thread and you need
-    what people actually wrote in it, the details, caveats, corrections, and
-    disagreements that a title alone never carries.
+    Use this once a web search or a subreddit listing turns up a promising
+    thread and you need what people actually wrote in it: the details,
+    corrections and disagreements a title never carries, and what has already
+    been said before anyone adds a comment. `locked: true` means the thread
+    takes no new comments.
 
-    Comments come back as a flat list (the reply tree is not available), and
-    neither are scores or vote counts.
+    Comments come back nested, replies under the comment they answer.
+    `hidden_replies` counts replies the archive left collapsed. There are no
+    scores or vote counts. Content comes from the Arctic Shift archive, which
+    can lag Reddit by minutes.
 
     Args:
-        url: A Reddit post URL or permalink (e.g.
+        url: A Reddit thread URL (e.g.
             https://www.reddit.com/r/python/comments/abc123/title/ or
-            /r/python/comments/abc123/title/).
-        comment_limit: Max comments to return.
+            https://redd.it/abc123).
+        comment_limit: Max comments to return (deeper ones are collapsed).
     """
-    u = url.strip()
-    path = u if u.startswith("/") else urlsplit(u).path
-    path = path.rstrip("/")
-    if path.endswith("/.rss"):
-        path = path[: -len("/.rss")]
-    feed_url = f"{REDDIT_BASE}{path}/.rss"
-
-    _, entries = await _fetch_feed(feed_url, {"limit": comment_limit})
-    posts = [e for e in entries if e["type"] == "post"]
-    comments = [e for e in entries if e["type"] == "comment"][:comment_limit]
-    if not posts and not comments:
-        raise RuntimeError("No content found — is this a valid post URL?")
-
-    return {
-        "post": posts[0] if posts else None,
-        "comment_count": len(comments),
-        "comments": comments,
-    }
+    post_id = _post_id_from_url(url)
+    posts = await _archive_get("/api/posts/ids", {"ids": post_id})
+    if not posts:
+        raise RuntimeError(
+            f"The Arctic Shift archive has no post {post_id} (yet). It may be very "
+            "new, removed, or the URL may be wrong."
+        )
+    limit = max(1, min(int(comment_limit), 25000))
+    tree = await _archive_get("/api/comments/tree", {"link_id": f"t3_{post_id}", "limit": limit})
+    comments, hidden = _refine_tree(tree)
+    return {"post": _refine_post(posts[0]), "comments": comments, "hidden_replies": hidden}
 
 
 @mcp.tool()
@@ -270,98 +354,90 @@ async def search_reddit(
     time_filter: str = "all",
     limit: int = 25,
 ) -> dict:
-    """Search Reddit discussions for real user opinions and experiences on a topic.
+    """Find threads on a topic inside one known subreddit.
 
-    Use this when the answer depends on what people who actually used or did the
-    thing report: hands-on impressions, "is X worth it", failure stories,
-    workarounds, recommendations, or where a community currently stands. Returns
-    matching posts and their text; follow up with get_post to read the comments.
+    Use this when you know which community discusses the topic and want its
+    threads about it, newest first. Follow up with get_post to read one.
 
-    Reddit's own search covers post titles and bodies, not comment text, so no
-    results means Reddit did not surface it, not that nobody posted it.
+    It cannot search all of Reddit. To find threads or communities on a topic
+    anywhere on Reddit, use your own web search with `site:reddit.com <topic>`
+    and pass the thread URLs to get_post. Keyword search can time out on very
+    large subreddits; browse_subreddit still works there.
 
     Args:
-        query: Search terms.
-        subreddit: Restrict to this subreddit (with or without "r/").
-        sort: relevance, hot, top, new, comments.
-        time_filter: hour, day, week, month, year, all.
+        query: Keywords, matched in titles and post text.
+        subreddit: The subreddit to search (required; with or without "r/").
+        sort: Accepted for compatibility; results are always newest first.
+        time_filter: Accepted for compatibility; has no effect.
         limit: Number of results (1-100).
     """
-    limit = max(1, min(int(limit), 100))
-    # The search feed mixes subreddit matches (t5) in with posts, so ask for a
-    # few extra entries to still return `limit` posts after filtering them out.
-    params = {"q": query, "sort": sort, "t": time_filter, "limit": min(100, limit + 5)}
-    if subreddit:
-        sub = subreddit.strip().removeprefix("r/").strip("/")
-        params["restrict_sr"] = "1"
-        url = f"{REDDIT_BASE}/r/{sub}/search.rss"
-    else:
-        url = f"{REDDIT_BASE}/search.rss"
-    title, entries = await _fetch_feed(url, params)
-    posts = [e for e in entries if e["type"] == "post"][:limit]
-    return {"query": query, "count": len(posts), "results": posts}
+    if not subreddit:
+        raise ValueError(
+            "search_reddit needs a subreddit: the archive cannot search all of Reddit. "
+            "Use your own web search with site:reddit.com to find threads, then "
+            "read them with get_post."
+        )
+    posts = await _archive_get(
+        "/api/posts/search",
+        {"subreddit": _sub_name(subreddit), "query": query, "sort": "desc", "limit": _clamp(limit)},
+    )
+    refined = [_refine_post(p) for p in posts or []]
+    return {"query": query, "count": len(refined), "results": refined}
 
 
 @mcp.tool()
-async def fetch_json(url: str) -> dict:
-    """Read a Reddit feed the other tools do not cover: a user, multireddit, or domain.
+async def find_subreddits(prefix: str, limit: int = 10) -> dict:
+    """Look up subreddits by name, with their size, description and rules.
 
-    Use this only for Reddit URLs outside the usual shapes, such as
-    /user/<name>, /r/<a>+<b>, or /domain/<site>. For browsing a subreddit,
-    searching, or reading a thread, use browse_subreddit, search_reddit, or
-    get_post instead.
+    Use this when choosing where to post: it shows how big each community is
+    and its posting rules. Read the rules (self-promotion rules especially)
+    before suggesting a post anywhere.
 
-    This is not a general web fetcher. URLs on other hosts are refused unless
-    the operator sets REDDIT_MCP_ALLOW_ANY_URL=1.
+    It matches the start of subreddit names, not topics. To find communities
+    on a topic, use your own web search with `site:reddit.com <topic>` first,
+    then look up the names it turns up here.
 
     Args:
-        url: A reddit.com URL.
+        prefix: The start of a subreddit name, with or without "r/".
+        limit: Number of subreddits (1-25).
     """
-    parts = urlsplit(url.strip())
-
-    if _is_reddit_host(parts.netloc):
-        path = parts.path.rstrip("/")
-        if not path.endswith(".rss"):
-            path += "/.rss"
-        target = urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
-        title, entries = await _fetch_feed(target)
-        return {"url": target, "feed_title": title, "count": len(entries), "entries": entries}
-
-    if not _allow_any_url():
-        raise ValueError(
-            f"{parts.netloc or url!s} is not a Reddit host, and this server only "
-            "reads Reddit. To fetch other hosts, restart it with "
-            "REDDIT_MCP_ALLOW_ANY_URL=1."
-        )
-
-    # Opted in: try the URL as given, then fall back to the .json convention.
-    async with httpx.AsyncClient(
-        timeout=TIMEOUT, follow_redirects=True, headers={"User-Agent": USER_AGENT}
-    ) as client:
-        resp = await _get_with_retry(client, url.strip())
-        if resp.is_success:
-            try:
-                return {"url": str(resp.url), "data": resp.json()}
-            except ValueError:
-                pass  # not JSON — try the .json fallback below
-
-        path = parts.path.rstrip("/")
-        if not path.endswith(".json"):
-            fallback = urlunsplit(
-                (parts.scheme, parts.netloc, path + ".json", parts.query, "")
-            )
-            resp = await _get_with_retry(client, fallback)
-
-    resp.raise_for_status()
-    try:
-        return {"url": str(resp.url), "data": resp.json()}
-    except ValueError:
-        return {
-            "url": str(resp.url),
-            "note": f"Response was not JSON (content-type: "
-            f"{resp.headers.get('content-type', '')}).",
-            "text": _truncate(resp.text, 5000),
+    found = await _archive_get(
+        "/api/subreddits/search",
+        {"subreddit_prefix": _sub_name(prefix), "limit": _clamp(limit, 25)},
+    )
+    found = found or []
+    names = [s.get("display_name") for s in found if s.get("display_name")]
+    rules_by_name: dict[str, list] = {}
+    rules_missing = False
+    rules: list = []
+    if names:
+        try:
+            rules = await _archive_get("/api/subreddits/rules", {"subreddits": ",".join(names)})
+        except ArchiveUnavailable:
+            rules_missing = True
+        for entry in rules or []:
+            rules_by_name[str(entry.get("subreddit", "")).lower()] = [
+                {"title": r.get("short_name"), "description": _truncate(r.get("description"), 600)}
+                for r in entry.get("rules") or []
+            ]
+    subreddits = [
+        {
+            "name": s.get("display_name"),
+            "subscribers": s.get("subscribers"),
+            "description": s.get("public_description"),
+            "rules": None
+            if rules_missing
+            else rules_by_name.get(str(s.get("display_name", "")).lower(), []),
         }
+        for s in found
+    ]
+    result: dict = {"count": len(subreddits), "subreddits": subreddits}
+    if rules_missing:
+        result["note"] = (
+            "The archive did not return the rules this time (rules: null means unknown, "
+            "not none). Try again before relying on them."
+        )
+    return result
 
 
 def main() -> None:
