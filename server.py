@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 USER_AGENT = os.environ.get(
     "REDDIT_USER_AGENT", "reddit-rss-mcp (+https://github.com/jorgen-k/reddit-mcp)"
@@ -55,8 +56,18 @@ minutes and can be temporarily unavailable; unavailable is not the same as no re
 mcp = MCPServer("reddit", instructions=INSTRUCTIONS)
 
 
-class ArchiveUnavailable(RuntimeError):
-    """The archive did not answer usefully (overloaded or down)."""
+# Only a ToolError's message reaches the client; the SDK hides any other
+# exception behind "Error executing tool X". These carry the reason to the model.
+class ArchiveUnavailable(ToolError, RuntimeError):
+    """The archive did not answer usefully (overloaded, rate-limiting or down)."""
+
+
+class ToolUsageError(ToolError, ValueError):
+    """The call cannot work as asked; the message says what to do instead."""
+
+
+class NotInArchive(ToolError, RuntimeError):
+    """The archive does not have the requested item."""
 
 
 def _iso(ts: float | None) -> str | None:
@@ -80,12 +91,15 @@ def _is_overload(resp) -> bool:
     return error.startswith("Timeout") or "timed out" in error.lower()
 
 
-async def _archive_get(path: str, params: dict) -> list | dict:
-    """GET an Arctic Shift endpoint and return its `data` field."""
+async def _archive_get(path: str, params: dict, patient: bool = True) -> list | dict:
+    """GET an Arctic Shift endpoint and return its `data` field.
+
+    patient=False makes one attempt, for calls that have a fallback.
+    """
     async with httpx.AsyncClient(
         timeout=TIMEOUT, follow_redirects=True, headers={"User-Agent": USER_AGENT}
     ) as client:
-        resp = await _get_with_retry(client, f"{ARCHIVE_BASE}{path}", params)
+        resp = await _get_with_retry(client, f"{ARCHIVE_BASE}{path}", params, patient)
     if resp.status_code >= 500:
         raise ArchiveUnavailable(
             f"The Arctic Shift archive is unavailable right now (HTTP {resp.status_code}). "
@@ -100,7 +114,7 @@ async def _archive_get(path: str, params: dict) -> list | dict:
     if not isinstance(body, dict):
         raise ArchiveUnavailable("The Arctic Shift archive sent an unexpected answer.")
     if body.get("error"):
-        raise ValueError(f"The Arctic Shift archive refused the request: {body['error']}")
+        raise ToolUsageError(f"The Arctic Shift archive refused the request: {body['error']}")
     return body.get("data")
 
 # Serialize the throttle so concurrent tool calls still respect MIN_INTERVAL.
@@ -138,7 +152,7 @@ def _wait_hint(headers) -> float | None:
 
 
 async def _get_with_retry(
-    client: httpx.AsyncClient, url: str, params: dict | None = None
+    client: httpx.AsyncClient, url: str, params: dict | None = None, patient: bool = True
 ) -> httpx.Response:
     """GET with throttling, retrying rate limits, overload and network errors.
 
@@ -147,6 +161,7 @@ async def _get_with_retry(
     same backoff but only OVERLOAD_RETRIES times. All waiting together stays
     under MAX_TOTAL_WAIT, so a struggling archive fails within a minute with
     ArchiveUnavailable instead of outlasting the client's tool timeout.
+    With patient=False it makes one attempt and never waits.
     """
     waited = 0.0
     trouble = 0  # overload answers and network errors so far
@@ -156,20 +171,24 @@ async def _get_with_retry(
         try:
             resp = await client.get(url, params=params)
         except httpx.TransportError:
-            resp = None
             trouble += 1
         else:
             if resp.status_code == 429:
                 hint = _wait_hint(resp.headers)
             elif _is_overload(resp):
+                # "Timeout. Maybe slow down a bit" is a rate limit in practice and
+                # carries the same reset header as a 429.
+                hint = _wait_hint(resp.headers)
                 trouble += 1
             else:
                 return resp
-        if trouble > OVERLOAD_RETRIES or attempt == MAX_RETRIES:
+        if not patient or trouble > OVERLOAD_RETRIES or attempt == MAX_RETRIES:
+            break
+        budget = MAX_TOTAL_WAIT - waited
+        if budget < 1:
             break
         delay = hint if hint is not None else BACKOFF_BASE * (2**attempt) + random.random()
-        if waited + delay > MAX_TOTAL_WAIT:
-            break
+        delay = min(delay, budget)
         await asyncio.sleep(delay)
         waited += delay
 
@@ -212,11 +231,11 @@ def _post_id_from_url(url: str) -> str:
         if match:
             return match.group(0)
     if len(segments) >= 3 and segments[-2] == "s":
-        raise ValueError(
+        raise ToolUsageError(
             f"{url!r} is a Reddit share link, which this server cannot resolve. "
             "Open it to get the thread URL (with /comments/<id>/) and pass that."
         )
-    raise ValueError(
+    raise ToolUsageError(
         f"{url!r} is not a Reddit thread URL. Expected "
         "https://www.reddit.com/r/<subreddit>/comments/<id>/... or https://redd.it/<id>."
     )
@@ -336,7 +355,7 @@ async def get_post(url: str, comment_limit: int = 50) -> dict:
     post_id = _post_id_from_url(url)
     posts = await _archive_get("/api/posts/ids", {"ids": post_id})
     if not posts:
-        raise RuntimeError(
+        raise NotInArchive(
             f"The Arctic Shift archive has no post {post_id} (yet). It may be very "
             "new, removed, or the URL may be wrong."
         )
@@ -361,8 +380,9 @@ async def search_reddit(
 
     It cannot search all of Reddit. To find threads or communities on a topic
     anywhere on Reddit, use your own web search with `site:reddit.com <topic>`
-    and pass the thread URLs to get_post. Keyword search can time out on very
-    large subreddits; browse_subreddit still works there.
+    and pass the thread URLs to get_post. When the archive's keyword search is
+    unavailable, only the subreddit's 100 newest posts are searched and the
+    result says so in `note`.
 
     Args:
         query: Keywords, matched in titles and post text.
@@ -372,15 +392,40 @@ async def search_reddit(
         limit: Number of results (1-100).
     """
     if not subreddit:
-        raise ValueError(
+        raise ToolUsageError(
             "search_reddit needs a subreddit: the archive cannot search all of Reddit. "
             "Use your own web search with site:reddit.com to find threads, then "
             "read them with get_post."
         )
-    posts = await _archive_get(
-        "/api/posts/search",
-        {"subreddit": _sub_name(subreddit), "query": query, "sort": "desc", "limit": _clamp(limit)},
-    )
+    sub = _sub_name(subreddit)
+    limit = _clamp(limit)
+    try:
+        posts = await _archive_get(
+            "/api/posts/search",
+            {"subreddit": sub, "query": query, "sort": "desc", "limit": limit},
+            patient=False,
+        )
+    except ArchiveUnavailable:
+        # The archive's keyword search is often switched off or overloaded while
+        # plain listings still work: filter the newest posts here instead.
+        newest = await _archive_get(
+            "/api/posts/search", {"subreddit": sub, "sort": "desc", "limit": 100}
+        )
+        words = query.lower().split()
+        posts = [
+            p
+            for p in newest or []
+            if all(w in f"{p.get('title') or ''} {p.get('selftext') or ''}".lower() for w in words)
+        ][:limit]
+        refined = [_refine_post(p) for p in posts]
+        return {
+            "query": query,
+            "count": len(refined),
+            "results": refined,
+            "note": "The archive's keyword search was unavailable, so only the "
+            f"subreddit's 100 newest posts were searched. Older threads on {query!r} "
+            "may exist: use your own web search with site:reddit.com for those.",
+        }
     refined = [_refine_post(p) for p in posts or []]
     return {"query": query, "count": len(refined), "results": refined}
 

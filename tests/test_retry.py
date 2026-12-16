@@ -208,3 +208,20 @@ def test_non_object_422_body_is_not_overload(record_sleep, no_throttle):
     client = FakeClient([FakeResponse(422, payload=["odd"])])
     resp = asyncio.run(server._get_with_retry(client, "http://x"))
     assert resp.status_code == 422
+
+
+def test_overload_honors_ratelimit_reset(record_sleep, no_throttle):
+    client = FakeClient(
+        [FakeResponse(422, {"X-RateLimit-Reset": "20"}, payload=OVERLOAD), FakeResponse(200)]
+    )
+    resp = asyncio.run(server._get_with_retry(client, "http://x"))
+    assert resp.status_code == 200
+    assert record_sleep == [20.0]
+
+
+def test_long_hint_is_clipped_to_budget(record_sleep, no_throttle):
+    client = FakeClient([FakeResponse(429, {"X-RateLimit-Reset": "500"})] * 20)
+    with pytest.raises(server.ArchiveUnavailable):
+        asyncio.run(server._get_with_retry(client, "http://x"))
+    assert sum(record_sleep) <= server.MAX_TOTAL_WAIT
+    assert client.calls >= 2  # it waited what the budget allows and tried again

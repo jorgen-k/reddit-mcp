@@ -33,4 +33,4 @@ There are no scores or comment counts. Do not guess them.
 
 ## When the archive fails
 
-The archive can be overloaded or down. An "unavailable" error is not "no results": say the archive is unavailable and try again later rather than concluding nobody has discussed the topic. `search_reddit` can time out on very large subreddits; `browse_subreddit` and web search still work there.
+The archive can be overloaded or down. An "unavailable" error is not "no results": say the archive is unavailable and try again later rather than concluding nobody has discussed the topic. When the archive's keyword search is unavailable, `search_reddit` searches only the 100 newest posts and says so in `note`; use web search for older threads.
