@@ -2,7 +2,7 @@
   "mcpServers": {
     "reddit": {
       "command": "uvx",
-      "args": ["reddit-rss-mcp==1.2.1"]
+      "args": ["reddit-rss-mcp==2.0.0"]
     }
   }
 }

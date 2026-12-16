@@ -166,7 +166,7 @@ Read-only, public content only. Be considerate with request volume; Arctic Shift
 
 **It depends on Reddit's API.** Arctic Shift collects through Reddit's Data API, whose public access Reddit closes in March 2027. What happens to the archive after that is not known.
 
-**Keyword search needs a subreddit,** and can time out on the largest ones. `browse_subreddit` and web search still work there.
+**Keyword search needs a subreddit.** When the archive's keyword search is unavailable, which it often is, `search_reddit` searches the subreddit's 100 newest posts instead and says so.
 
 **No scores, vote counts, or comment counts.** See above.
 
