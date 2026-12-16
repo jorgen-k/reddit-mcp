@@ -4,7 +4,7 @@
 
 **Read Reddit from local MCP-compatible clients, including Claude Code, Codex, and ChatGPT Desktop, without an API key.** No app registration, no account.
 
-Reddit ended its public RSS feeds on 13 November 2026 and is closing public access to its Data API. This server now reads Reddit from [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift), a public archive of Reddit posts and comments that runs minutes behind the site.
+**Working again since 2.0.0.** Reddit ended its public RSS feeds on 13 November 2026 and is closing public access to its Data API. This server now reads Reddit from [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift), a public archive of Reddit posts and comments that runs minutes behind the site.
 
 It does not search all of Reddit; the archive cannot. Your AI client finds threads and communities with its own web search (`site:reddit.com <topic>`), and this server reads them: a thread with its full comment tree, a subreddit's newest posts, keyword search inside a subreddit, and a subreddit's rules.
 
